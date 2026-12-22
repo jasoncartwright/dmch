@@ -9,8 +9,10 @@ import logging
 import re
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
+from urllib.parse import urljoin
 from urllib.request import Request, urlopen
-from urllib.error import URLError, HTTPError
 from bs4 import BeautifulSoup, NavigableString
 
 # Configure logging
@@ -21,6 +23,13 @@ logging.basicConfig(
 
 # Constants
 USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.13; rv:61.0) Gecko/20100101 Firefox/61.0'
+DM_HP_URL = "https://www.dailymail.co.uk/home/index.html"
+DM_COMMENT_URL = "https://secured.dailymail.co.uk/reader-comments/p/asset/readcomments/%s?max=1&sort=voteRating&order=desc&rcCache=shout"
+COMMENT_WORKERS = 6
+COMMENT_TIMEOUT = 10
+# Fail rather than publish the ordinary homepage if fewer articles than this get a comment
+MIN_UPDATED_RATIO = 0.25
+
 
 def fetch_url(url, headers=None, timeout=30):
     """Fetch a URL and return the content."""
@@ -31,22 +40,95 @@ def fetch_url(url, headers=None, timeout=30):
         req = Request(url, headers=headers)
         with urlopen(req, timeout=timeout) as response:
             return response.read(), response.status
-    except (URLError, HTTPError) as e:
+    except (OSError, HTTPException) as e:  # URLError, HTTPError and timeouts are all OSErrors
         logging.error(f"Error fetching {url}: {e}")
         return None, None
+
+
+def fetch_top_comment(article_id):
+    """Return the text of an article's top-rated comment, or None if there isn't one."""
+    headers = {
+        'User-Agent': USER_AGENT,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'X-Requested-With': 'XMLHttpRequest'
+    }
+    content, status = fetch_url(DM_COMMENT_URL % article_id, headers=headers, timeout=COMMENT_TIMEOUT)
+    if status != 200 or not content:
+        return None
+    
+    try:
+        message = json.loads(content)["payload"]["page"][0]["message"]
+    except (KeyError, IndexError, TypeError, ValueError) as e:
+        logging.debug(f"No comment found for article {article_id}: {e!r}")
+        return None
+    
+    if not isinstance(message, str) or not message.strip():
+        return None
+    return message
+
+
+def replace_headlines(links, comment):
+    """Replace an article's headlines with a comment, keeping images. Returns True if any changed."""
+    headline_replaced = False
+    carousel_replaced = False
+    for link in links:
+        if link.find('img') is None:
+            # Only the first text-only link is the headline; later ones are teasers
+            if not headline_replaced:
+                link.clear()
+                link.append(NavigableString(comment))
+                headline_replaced = True
+            continue
+        
+        # Images and headlines can share a link: <strong> in ul.link-bogr2,
+        # or a description <div> in carousel slides
+        strong_tag = link.find('strong')
+        if strong_tag:
+            strong_tag.clear()
+            strong_tag.append(NavigableString(comment))
+            headline_replaced = True
+            continue
+        slide_text = link.find(class_="img-gallery-slide-item-desc")
+        if slide_text:
+            slide_text.clear()
+            slide_text.append(NavigableString(comment))
+            carousel_replaced = True
+    return headline_replaced or carousel_replaced
+
+
+def make_static(soup):
+    """Remove scripts and other active content, which would otherwise rewrite the page."""
+    for element in soup.find_all(["script", "noscript", "iframe"]):
+        element.decompose()
+    for element in soup.find_all(True):
+        for attr in [name for name in element.attrs if name.lower().startswith("on")]:
+            del element[attr]
+    # Without scripts, connections opened early to ad networks are never used
+    for element in soup.find_all("link", rel=["preconnect", "dns-prefetch"]):
+        element.unwrap()  # html.parser nests content inside unclosed <link> tags
+
+
+def make_urls_absolute(soup):
+    """Point relative URLs at the Daily Mail rather than at wherever this page is hosted."""
+    for attr in ("href", "src", "action"):
+        for element in soup.find_all(attrs={attr: True}):
+            # In-page anchors still work as they are
+            if not element[attr].startswith("#"):
+                try:
+                    element[attr] = urljoin(DM_HP_URL, element[attr])
+                except ValueError:
+                    logging.warning(f"Leaving malformed URL as it is: {element[attr]}")
 
 
 def main():
     """Main function to crawl Daily Mail and generate index.html"""
     
-    dm_hp_url = "https://www.dailymail.co.uk/home/index.html"
-    dm_comment_url = "https://secured.dailymail.co.uk/reader-comments/p/asset/readcomments/%s?max=1&sort=voteRating&order=desc&rcCache=shout"
     article_id_regex = r"article-(\d+)"
     article_href_pattern = re.compile(r'/[^/]+/article-\d+/')
     
     # Fetch the Daily Mail homepage
-    logging.info(f"Fetching Daily Mail homepage: {dm_hp_url}")
-    dm_hp_content, status_code = fetch_url(dm_hp_url)
+    logging.info(f"Fetching Daily Mail homepage: {DM_HP_URL}")
+    dm_hp_content, status_code = fetch_url(DM_HP_URL)
     
     if status_code != 200 or dm_hp_content is None:
         logging.error(f"Failed to fetch homepage. Status: {status_code}")
@@ -74,70 +156,27 @@ def main():
     
     logging.info(f"Found {len(articles_dict)} unique articles")
     
-    # Track image preservation statistics
-    total_image_links_preserved = 0
+    # Fetch the top comments in parallel, then replace the headlines
+    with ThreadPoolExecutor(max_workers=COMMENT_WORKERS) as executor:
+        comments = list(executor.map(fetch_top_comment, articles_dict))
     
-    # Process each article
-    for i, (article_id, links) in enumerate(articles_dict.items()):
-        headline_comment_url = dm_comment_url % article_id
-        
-        # Fetch top comment
-        headers = {
-            'User-Agent': USER_AGENT,
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'X-Requested-With': 'XMLHttpRequest'
-        }
-        
-        comment_content, comment_status = fetch_url(headline_comment_url, headers=headers)
-        
-        if comment_status == 200 and comment_content:
-            try:
-                comment_data = json.loads(comment_content)
-                # Safely access nested JSON structure
-                if (comment_data.get("payload") and 
-                    comment_data["payload"].get("page") and 
-                    len(comment_data["payload"]["page"]) > 0):
-                    comment = comment_data["payload"]["page"][0]["message"]
-                    # Replace text for the first text-only link (headline), skip image links to preserve them
-                    headline_updated = False
-                    links_with_images = 0
-                    for link in links:
-                        # Check if link contains an image
-                        if link.find('img') is None:
-                            # Only replace the first text-only link (the headline)
-                            if not headline_updated:
-                                link.clear()
-                                link.append(NavigableString(comment))
-                                headline_updated = True
-                        else:
-                            # Link has an image - check if it has a <strong> tag with headline text
-                            strong_tag = link.find('strong')
-                            if strong_tag:
-                                # Replace text in <strong> tag while preserving image
-                                # This handles cases like ul.link-bogr2 where images and headlines coexist
-                                strong_tag.clear()
-                                strong_tag.append(NavigableString(comment))
-                                headline_updated = True
-                            links_with_images += 1
-                        # Ensure full URL for all links
-                        if not link["href"].startswith("http"):
-                            link["href"] = f"https://www.dailymail.co.uk{link['href']}"
-                    
-                    # Update total count
-                    total_image_links_preserved += links_with_images
-                    
-                    status = "headline updated" if headline_updated else "no text-only links"
-                    log_msg = f"Processed article {i+1}/{len(articles_dict)}: {article_id} - {status}"
-                    if links_with_images > 0:
-                        log_msg += f" ({links_with_images} image links preserved)"
-                    logging.info(log_msg)
-            except (KeyError, IndexError, json.JSONDecodeError) as e:
-                logging.debug(f"No comment found for article {article_id}: {e}")
+    updated_count = 0
+    for (article_id, links), comment in zip(articles_dict.items(), comments):
+        if comment is None:
+            logging.info(f"Article {article_id}: no comment")
+        elif replace_headlines(links, comment):
+            updated_count += 1
+            logging.info(f"Article {article_id}: headline updated")
         else:
-            logging.debug(f"Failed to fetch comment for article {article_id}")
+            logging.info(f"Article {article_id}: no headline to replace")
     
-    # Log image preservation statistics
-    logging.info(f"Image preservation: {total_image_links_preserved} article links with images preserved")
+    logging.info(f"Updated headlines for {updated_count}/{len(articles_dict)} articles")
+    if not articles_dict or updated_count < len(articles_dict) * MIN_UPDATED_RATIO:
+        logging.error("Too few headlines were replaced, so index.html has not been written")
+        sys.exit(1)
+    
+    make_static(dm_hp_content_soup)
+    make_urls_absolute(dm_hp_content_soup)
     
     # Inject CSS to hide ad-slot elements
     head_tag = dm_hp_content_soup.find('head')
