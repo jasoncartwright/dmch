@@ -35,18 +35,20 @@ This will generate an `index.html` file in the current directory.
 The repository includes a GitHub Actions workflow that:
 - Runs every hour automatically
 - Executes `dmch.py` to generate a fresh `index.html`
-- Commits and pushes the changes
+- Deploys the page to GitHub Pages, without committing it to the repository
+- Keeps its own schedule enabled, as GitHub disables schedules after 60 days without repository activity
 - Can be triggered manually from the Actions tab
 
 ### GitHub Pages
 
-To serve the generated `index.html` with GitHub Pages:
+The workflow deploys the page itself, so Pages needs to be set to use it:
 
 1. Go to your repository Settings
 2. Navigate to Pages
-3. Under "Source", select "Deploy from a branch"
-4. Select the branch containing `index.html` (e.g., `main` or `master`)
-5. Click Save
+3. Under "Source", select "GitHub Actions"
+4. Run the workflow from the Actions tab
+
+If a run fails, the last deployed page stays up. Running the workflow on a branch other than `main` tests the build without deploying it.
 
 Your page will be available at `https://[username].github.io/dmch/`
 
