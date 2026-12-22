@@ -33,3 +33,7 @@ wheels/
 # OS
 .DS_Store
 Thumbs.db
+
+# Generated page, deployed by the workflow
+/index.html
+/_site/
