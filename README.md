@@ -11,7 +11,8 @@ A Python script that fetches the Daily Mail homepage and replaces article headli
 3. For each article, fetches the top-rated comment
 4. Replaces the headline text with the top comment
 5. **Preserves all images** - Links containing images are kept intact to maintain the visual layout
-6. Outputs the modified page as `index.html`
+6. Removes the Daily Mail's scripts and iframes, which would otherwise rewrite the page, and points its links at the Daily Mail
+7. Outputs the modified page as `index.html`, or fails without writing it if too few headlines (under 25%) were replaced
 
 ## Important Notes
 
